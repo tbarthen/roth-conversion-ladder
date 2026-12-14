@@ -35,7 +35,8 @@ function assertSane(rows) {
     for (const k of ['tradBal', 'rothBal', 'taxBal', 'hsaBal', 'totalTax', 'conversionAmount', 'unmetSpending']) {
       assert.ok(r[k] >= 0, `age ${r.age}: ${k} negative`);
     }
-    assert.ok(r.taxBasis <= r.taxBal + 1e-6);
+    assert.ok(r.taxBasis >= 0, `age ${r.age}: taxBasis negative`);
+    if (r.taxBal <= 0) assert.equal(r.taxBasis, 0, `age ${r.age}: basis left in an empty account`);
   }
 }
 
@@ -703,4 +704,83 @@ test('IRMAA in the first two years uses the prior-year income entered', () => {
   near(assert, known[0].irmaaSurcharge, E.irmaaSurcharge(td, 300000, 'single', START, 0, 0, 1).annual, 0.01);
   assert.ok(known[0].irmaaSurcharge > known[1].irmaaSurcharge);
   near(assert, known[2].irmaaMagi, known[0].taxDetail ? known[0].taxDetail.magi : known[2].irmaaMagi, 0.01); /* then the projection's own history */
+});
+
+/* ---- review fixes ---- */
+
+test('an RMD taken while still working is saved in the taxable account, not lost', () => {
+  /* 74, working until 78, single, no growth: the RMD's extra tax is paid from it and the rest reinvested */
+  const rows = run(baseInputs({ currentAge: 74, retirementAge: 78, lifeExpectancy: 80, grossIncome: 100000, traditionalBalance: 1000000,
+    rothBalance: 0, taxableBalance: 0, taxableCostBasis: 0, ssAnnualBenefit: 0, preRetirementGrowth: 0, rothGrowth: 0, taxableGrowth: 0, inflationRate: 0, bracketInflation: 0 }));
+  const y = rows[0];
+  assert.equal(y.working, true);
+  assert.ok(y.rmd > 30000);
+  const extraTax = y.totalTax - y.paycheckTax;
+  assert.ok(extraTax > 0, 'the RMD raises the tax');
+  near(assert, y.taxBal, y.rmd - extraTax, 1);
+  near(assert, y.surplusReinvested, y.rmd - extraTax, 1);
+  near(assert, y.totalEstate, 1000000 - extraTax, 1, 'only the RMD tax leaves the accounts');
+});
+
+test('Social Security collected while working is saved after its tax', () => {
+  const inp = baseInputs({ currentAge: 67, retirementAge: 70, lifeExpectancy: 75, grossIncome: 80000, ssAnnualBenefit: 30000, ssStartAge: 67,
+    traditionalBalance: 0, rothBalance: 0, taxableBalance: 0, taxableCostBasis: 0, preRetirementGrowth: 0, rothGrowth: 0, taxableGrowth: 0, inflationRate: 0, bracketInflation: 0 });
+  const y = run(inp)[0];
+  assert.equal(y.working, true);
+  assert.ok(y.ssIncome > 29000);
+  const noSs = run({ ...inp, ssAnnualBenefit: 0 })[0];
+  near(assert, y.paycheckTax, noSs.totalTax, 0.01, 'the paycheck covers the wages tax only');
+  near(assert, y.taxBal, y.ssIncome - (y.totalTax - noSs.totalTax), 1);
+});
+
+test('reinvested tax-exempt interest adds to cost basis', () => {
+  const rows = run(baseInputs({ annualSpending: 0, ssAnnualBenefit: 0, traditionalBalance: 0, rothBalance: 0, dividendYield: 0,
+    taxableBalance: 1000000, taxableCostBasis: 1000000, taxableGrowth: 4, taxExemptInterest: 40000, lifeExpectancy: 63 }));
+  near(assert, rows[0].taxBal, 1040000, 1e-6);
+  near(assert, rows[0].taxBasis, 1040000, 1e-6);
+  assert.equal(rows.at(-1).drawdownTax, 0, 'no gain to tax: all the growth was interest');
+});
+
+test('a market loss keeps its basis, so the recovery is not taxed as a gain', () => {
+  const inp = baseInputs({ annualSpending: 0, ssAnnualBenefit: 0, traditionalBalance: 0, rothBalance: 0, dividendYield: 0,
+    taxableBalance: 100000, taxableCostBasis: 100000, taxableGrowth: -10, lifeExpectancy: 62 });
+  const rows = run(inp);
+  near(assert, rows[0].taxBal, 90000, 1e-6);
+  near(assert, rows[0].taxBasis, 100000, 1e-6, 'basis above the balance is an unrealized loss');
+  /* Spending from it realizes no gain, and takes basis in proportion */
+  const spend = run({ ...inp, annualSpending: 9000, inflationRate: 0 })[0];
+  near(assert, spend.taxableWithdrawal, 9000, 1);
+  assert.equal(spend.realizedCapGains, 0);
+  near(assert, spend.taxBasis, 100000 * (81000 / 90000), 1);
+});
+
+test('Roth earnings withdrawn before 59 1/2 are taxed as income as well as penalized', () => {
+  /* 50, retired, only a Roth of 100,000 contributions + 100,000 earnings: spending past the contributions reaches earnings */
+  const inp = baseInputs({ currentAge: 50, retirementAge: 50, lifeExpectancy: 52, traditionalBalance: 0, taxableBalance: 0, taxableCostBasis: 0,
+    rothBalance: 100000, ssAnnualBenefit: 0, annualSpending: 0, preRetirementGrowth: 0, rothGrowth: 0, taxableGrowth: 0, inflationRate: 0, bracketInflation: 0 });
+  const rows = E.runProjection({ ...inp, rothBalance: 100000 }, 'noConversion', { startYear: 2026 }, td);
+  assert.equal(rows[0].rothEarningsTaxed, 0);
+  /* Grow the Roth 30% in year one (30,000 of earnings), then spend 120,000 */
+  const grown = E.runProjection({ ...inp, rothGrowth: 30, annualSpending: 120000 }, 'noConversion', { startYear: 2026 }, td)[0];
+  assert.ok(grown.rothEarningsTaxed > 20000 && grown.rothEarningsTaxed < 30000, `earnings beyond the 100,000 of contributions, got ${grown.rothEarningsTaxed}`);
+  assert.equal(grown.unmetSpending, 0);
+  near(assert, grown.taxDetail.ordinaryIncome, grown.rothEarningsTaxed, 1e-6);
+  assert.ok(grown.federalTax > 0);
+  near(assert, grown.rothPenalty, grown.rothEarningsTaxed * td.penalties.earlyDistributionRate, 1e-6);
+  /* At 60 the same withdrawal is qualified: no tax, no penalty */
+  const later = E.runProjection({ ...inp, currentAge: 60, retirementAge: 60, lifeExpectancy: 62, rothGrowth: 30, annualSpending: 120000 }, 'noConversion', { startYear: 2026 }, td)[0];
+  assert.equal(later.rothEarningsTaxed, 0);
+  assert.equal(later.federalTax, 0);
+});
+
+test('a state pension exclusion covers pension streams only', () => {
+  const inp = (streams) => baseInputs({ currentAge: 66, retirementAge: 66, lifeExpectancy: 67, stateAbbr: 'PA', traditionalBalance: 0, rothBalance: 0,
+    taxableBalance: 0, taxableCostBasis: 0, ssAnnualBenefit: 0, annualSpending: 0, incomeStreams: streams });
+  const pension = run(inp([{ name: 'Pension', amount: 30000, owner: 'you', startAge: '', endAge: '', cola: 'inflation', taxable: 'full', kind: 'pension' }]))[0];
+  const rental = run(inp([{ name: 'Rental', amount: 30000, owner: 'you', startAge: '', endAge: '', cola: 'inflation', taxable: 'full', kind: 'other' }]))[0];
+  assert.equal(pension.stateTax, 0);
+  assert.ok(rental.stateTax > 800, `rental income is taxed by PA, got ${rental.stateTax}`);
+  /* Streams saved before the kind existed: a pension when the name says so */
+  const n = E.normalizeInputs({ incomeStreams: [{ name: 'Teacher pension', amount: 1 }, { name: 'Rental', amount: 1 }, { name: 'Annuity', amount: 1, kind: 'pension' }] }, td);
+  assert.deepEqual(n.incomeStreams.map(x => x.kind), ['pension', 'other', 'pension']);
 });

@@ -165,7 +165,7 @@ test('profile migration: a single pension amount becomes one stream that behaves
   assert.equal('incomeStreams' in old, false);
   const n = E.normalizeInputs(old, td);
   assert.equal(n.incomeStreams.length, 1);
-  assert.deepEqual(n.incomeStreams[0], { name: 'Pension', amount: 24000, owner: 'you', startAge: 65, endAge: null, colaRate: 2, taxable: 'full', taxablePercent: 100 });
+  assert.deepEqual(n.incomeStreams[0], { name: 'Pension', kind: 'pension', amount: 24000, owner: 'you', startAge: 65, endAge: null, colaRate: 2, taxable: 'full', taxablePercent: 100 });
   assert.equal('pensionIncome' in n, false);
   const rows = run(old);
   assert.equal(rows.find(r => r.age === 64).pension, 0, 'nothing while working');

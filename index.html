@@ -2408,7 +2408,7 @@ const SAMPLE_PROFILES = [
       grossIncome: 0,
       ssAnnualBenefit: 38000, ssStartAge: 67,
       spouseSsBenefit: 32000, spouseSsStartAge: 67,
-      incomeStreams: [{ name: 'Pension', amount: 24000, owner: 'you', startAge: 62, endAge: '', cola: 'inflation', colaRate: '', taxable: 'full', taxablePercent: 100 }],
+      incomeStreams: [{ name: 'Pension', kind: 'pension', amount: 24000, owner: 'you', startAge: 62, endAge: '', cola: 'inflation', colaRate: '', taxable: 'full', taxablePercent: 100 }],
       annualSpending: 120000
     }
   }
@@ -2445,12 +2445,22 @@ const INCOME_COLA_OPTIONS = [
   { value: 'none', label: 'Stays the same (flat)' },
   { value: 'custom', label: 'Rises by a set % each year' }
 ];
-const makeIncomeStream = (over = {}) => ({
-  name: '', amount: '', owner: 'you', startAge: '', endAge: '', cola: 'inflation', colaRate: '', taxable: 'full', taxablePercent: 85, ...over
-});
+/* kind: 'pension' (a pension or retirement-plan payout, which states with a
+   pension exclusion leave out) or 'other'. Streams saved before the kind
+   existed are pensions when their name says so (as in the engine). */
+const INCOME_KIND_OPTIONS = [
+  { value: 'pension', label: 'A pension or retirement-plan payout' },
+  { value: 'other', label: 'Something else (disability, annuity, rental, work\u2026)' }
+];
+const streamKindOf = (x) => x.kind === 'pension' || x.kind === 'other' ? x.kind
+  : (typeof x.name === 'string' && /pension/i.test(x.name) ? 'pension' : 'other');
+const makeIncomeStream = (over = {}) => {
+  const x = { name: '', amount: '', owner: 'you', startAge: '', endAge: '', cola: 'inflation', colaRate: '', taxable: 'full', taxablePercent: 85, ...over };
+  return { ...x, kind: streamKindOf(x) };
+};
 /* Older profiles had a single pension amount: one fully-taxable stream from retirement, rising with inflation. */
 const streamsFromPension = (pension, retirementAge) => Number(pension) > 0
-  ? [makeIncomeStream({ name: 'Pension', amount: Number(pension), startAge: retirementAge === '' || retirementAge == null ? '' : Number(retirementAge), taxablePercent: 100 })]
+  ? [makeIncomeStream({ name: 'Pension', kind: 'pension', amount: Number(pension), startAge: retirementAge === '' || retirementAge == null ? '' : Number(retirementAge), taxablePercent: 100 })]
   : [];
 
 /* What the optimizer ranks plans by. Profiles saved before this question
@@ -3021,7 +3031,8 @@ function InputForm({ inputs, setInputs, onCalculate, rates, taxDataLine, validat
     const to = x.endAge === '' || x.endAge == null ? 'for life' : `until ${who === 'your' ? 'your' : 'their'} age ${x.endAge}`;
     const cola = x.cola === 'none' ? 'flat' : x.cola === 'custom' ? `rising ${x.colaRate || 0}% a year` : 'rising with inflation';
     const tax = x.taxable === 'partial' ? `${x.taxablePercent === '' ? '?' : x.taxablePercent}% taxable` : x.taxable === 'socialSecurity' ? 'taxed like Social Security' : 'fully taxable';
-    return `${amt} a year of ${who} income from ${from}, ${to}, ${cola}, ${tax}.`;
+    const kind = streamKindOf(x) === 'pension' ? ' (a pension)' : '';
+    return `${amt} a year of ${who} income${kind} from ${from}, ${to}, ${cola}, ${tax}.`;
   };
   const streamField = (i, key, label, opts = {}) => {
     const x = streams[i];
@@ -3063,6 +3074,8 @@ function InputForm({ inputs, setInputs, onCalculate, rates, taxDataLine, validat
         x.cola === 'custom' && streamField(i, 'colaRate', 'Yearly increase', { suffix: '%', min: 0, max: 15, step: '0.1' }),
         streamField(i, 'taxable', 'How is it taxed?', { type: 'select', options: INCOME_TAX_OPTIONS,
           help: x.taxable === 'socialSecurity' ? 'Added to Social Security: up to 85% is taxable, by the same formula, and your state treats it like Social Security.' : undefined }),
+        streamField(i, 'kind', 'What kind of income?', { type: 'select', options: INCOME_KIND_OPTIONS,
+          help: 'Some states (e.g. Pennsylvania, Illinois, Mississippi) leave pensions out of state income but tax other income.' }),
         x.taxable === 'partial' && streamField(i, 'taxablePercent', 'Taxable share', { suffix: '%', min: 0, max: 100, help: 'The part that counts as income. E.g. 85% if you paid 15% of a disability premium with after-tax money; the rest is tax-free.' })
       ),
       React.createElement('div', { className: 'income-row-foot' },
@@ -3526,7 +3539,7 @@ function PlainSummary({ result, summary: s, inputs, rates, inflationRate, onAppl
   const notes = [];
   if (s.workingConversionYears > 0) {
     const n = s.workingConversionYears;
-    notes.push({ text: `${n === s.conversionYears ? 'All' : n} of the conversion${n === 1 ? '' : 's'} ${n === 1 ? 'happens' : 'happen'} while you are still working. Each is taxed on top of your wages and other income that year; the extra tax is paid ${inputs.taxPaymentSource === 'conversion' ? 'by withholding it from the conversion' : 'from your taxable account'}, while your paycheck covers the rest as usual. Choose “No — only after I retire” under Conversion Strategy to rule this out.` });
+    notes.push({ text: `${n === s.conversionYears ? 'All' : n} of the conversion${n === 1 ? '' : 's'} ${n === 1 ? 'happens' : 'happen'} while you are still working. Each is taxed on top of your wages and other income that year; the extra tax is paid ${inputs.taxPaymentSource === 'conversion' ? 'by withholding it from the conversion' : 'from your taxable account'}, while your paycheck covers the tax on your wages as usual. Choose “No — only after I retire” under Conversion Strategy to rule this out.` });
   }
   const streamsIn = (inputs.incomeStreams || []).filter(x => Number(x.amount) > 0);
   if (streamsIn.length) {
@@ -3726,7 +3739,7 @@ function YearMath({ result, rates }) {
   const cash = r.rmd + r.ssIncome + r.pension + (r.otherIncomeTaxFree || 0);
   const streamRows = (r.incomeStreams || []).filter(x => x.taxable !== 'socialSecurity');
   const ssLike = (r.incomeStreams || []).filter(x => x.taxable === 'socialSecurity');
-  const payingSection = !r.working || r.conversionAmount > 0;
+  const payingSection = !r.working || r.conversionAmount > 0 || cash > 0;
 
   return React.createElement('div', { className: 'card' },
     React.createElement('h2', null, 'Show the math'),
@@ -3746,6 +3759,7 @@ function YearMath({ result, rates }) {
         ...streamRows.map((x, i) => row(`${x.name}${x.taxable === 'partial' ? ` (${x.taxablePercent}% of ${fmt(x.amount)} is taxable)` : ''}`, x.taxablePart)),
         iraTotal > 0 && row(`Traditional IRA/401(k) withdrawals (RMD ${fmt(r.rmd)} + conversion ${fmt(r.conversionAmount)} + extra ${fmt(r.tradWithdrawal)})`, iraTotal),
         r.hsaWithdrawal > 0 && row('HSA withdrawals (non-medical)', r.hsaWithdrawal),
+        r.rothEarningsTaxed > 0 && row('Roth earnings withdrawn before 59½ (taxable)', r.rothEarningsTaxed),
         r.dividendIncome > 0 && row('Dividends (taxable account)', r.dividendIncome),
         r.realizedCapGains > 0 && row('Capital gains from selling taxable investments', r.realizedCapGains),
         r.ssIncome > 0 && row(`Social Security ${fmt(r.ssIncome)}${r.ssSource === 'survivor' ? ' (survivor benefit' + (r.ssIncome > r.ssSurvivor + 0.5 ? ' + spouse' : '') + ')' : ''}${ssLike.length ? ` (incl. ${ssLike.map(x => `${x.name} ${fmt(x.amount)}`).join(', ')}, taxed the same way)` : ''} — taxable part`, t.taxableSS),
@@ -3772,12 +3786,12 @@ function YearMath({ result, rates }) {
         r.hsaPenalty > 0 && row('20% HSA penalty (before 65)', r.hsaPenalty),
         row('Total tax this year', r.totalTax, { total: true }),
         row('Top federal bracket reached', pct(r.marginalRate), { raw: true, sub: true }),
-        payingSection && section(r.working ? '5. Paying the conversion tax while working' : '5. Paying for the year'),
+        payingSection && section(r.working ? (r.conversionAmount > 0 ? '5. Paying the conversion tax while working' : '5. Paying the tax on other income while working') : '5. Paying for the year'),
         payingSection && !r.working && row('Spending goal', r.spendingTarget),
         payingSection && !r.working && row('+ taxes', r.totalTax),
         payingSection && r.working && row('Taxes this year', r.totalTax),
-        payingSection && r.working && row('− covered by your paycheck (the tax there would be without a conversion)', -r.paycheckTax),
-        payingSection && !r.working && cash > 0 && row('− Social Security, other income and RMD cash', -cash),
+        payingSection && r.working && row('− covered by your paycheck (the tax on your wages)', -r.paycheckTax),
+        payingSection && cash > 0 && row('− Social Security, other income and RMD cash', -cash),
         payingSection && r.taxFromConversion > 0 && row('− tax withheld from the conversion', -r.taxFromConversion),
         payingSection && r.taxableWithdrawal > 0 && row('Taken from taxable account', r.taxableWithdrawal, { sub: true }),
         payingSection && r.rothWithdrawal > 0 && row('Taken from Roth', r.rothWithdrawal, { sub: true }),
@@ -4332,9 +4346,9 @@ function KeyAssumptions({ rates }) {
   const y = rates.taxYear;
   const items = [
     `Tax figures: ${y} federal brackets, deductions, capital-gains brackets, Medicare IRMAA and state brackets from data/rates.json (see Sources). Future years are indexed with your "bracket inflation" rate; NIIT and Social Security thresholds are fixed by law and are not indexed.`,
-    'Spending is paid first from Social Security, pensions and RMDs, then from the taxable account. In the no-conversion baseline the traditional IRA/401(k) is drawn next once withdrawals are penalty-free (59½), then the Roth, then the HSA — the usual order. Conversion plans fill the target bracket with the conversion, so they draw the Roth next (contributions, then conversions oldest first, then earnings), then extra traditional withdrawals, then the HSA. Before 59½ every plan draws the Roth before the traditional account. Extra cash (e.g. large RMDs) is reinvested in the taxable account.',
+    'Spending is paid first from Social Security, pensions and RMDs, then from the taxable account. In the no-conversion baseline the traditional IRA/401(k) is drawn next once withdrawals are penalty-free (59½), then the Roth, then the HSA — the usual order. Conversion plans fill the target bracket with the conversion, so they draw the Roth next (contributions, then conversions oldest first, then earnings), then extra traditional withdrawals, then the HSA. Before 59½ every plan draws the Roth before the traditional account. Extra cash (e.g. large RMDs) is reinvested in the taxable account. While still working the salary is assumed to cover spending and the tax on the wages, so an RMD, Social Security or other income received in those years pays its own tax and the rest is saved in the taxable account.',
     'Taxes are added to spending and paid the same way, unless you choose to pay conversion tax from the converted amount (withholding), which reduces what reaches the Roth and counts as an early distribution before 59½.',
-    'Optimized strategy: each year, convert enough to fill ordinary taxable income to the top of the target bracket. In "let the calculator choose" mode every bracket from 10% to 35% is tried, each with and without staying $1,000 under the next Medicare IRMAA threshold. In a working year the conversion stacks on wages and all other income of that year, so only the room left under the bracket is converted; its extra tax (the difference from the year’s tax without a conversion) is paid from the taxable account, then the Roth, then the traditional account and the HSA, or withheld from the conversion, and the paycheck covers the rest as usual. Working-year conversions are tried unless you turn them off, and a plan converts while working only when that comes out ahead.',
+    'Optimized strategy: each year, convert enough to fill ordinary taxable income to the top of the target bracket. In "let the calculator choose" mode every bracket from 10% to 35% is tried, each with and without staying $1,000 under the next Medicare IRMAA threshold. In a working year the conversion stacks on wages and all other income of that year, so only the room left under the bracket is converted; the paycheck covers the tax on the wages, and the rest of the year’s tax (the conversion’s, and that on any RMD, Social Security or other income) is paid from that other income first, then from the taxable account, the Roth, the traditional account and the HSA, or withheld from the conversion. Working-year conversions are tried unless you turn them off, and a plan converts while working only when that comes out ahead.',
     'Goal “Keep the most for myself” (the default): the plan with the most spendable wealth at the end of the projection, in today’s dollars. Spendable wealth = Roth + HSA + taxable account + traditional balance − the drawdown tax: the extra federal and state income tax, capital-gains tax, NIIT and Medicare IRMAA the owner (or the surviving spouse, at their filing status) would pay taking the traditional balance and the taxable account’s unrealized gains out in equal parts over 10 years, on top of that year’s Social Security, pension and dividends, using that year’s indexed brackets, deductions and thresholds. It is a valuation, not a spending plan: it counts the growth given up by paying tax early as well as the tax saved later. Guard: a plan that leaves spending unpaid is never chosen over one that leaves less unpaid, whatever it ends with. Ties go to the less aggressive plan (lower bracket; staying under the IRMAA threshold before ignoring it).',
     'Goal “Leave the most to my heirs”: the plan with the largest after-tax wealth at the end of the projection, minus any unpaid spending. After-tax wealth: Roth + taxable + (traditional + HSA) × (1 − heirs’ tax rate). Taxable accounts get a stepped-up basis at death, so no capital-gains tax is charged on them. Profiles saved before the goal question existed load with “Keep the most for myself”.',
     'Federal tax: ordinary income through the brackets; qualified dividends and long-term gains stacked on top at 0/15/20%, with any unused standard deduction applied to them first; 3.8% NIIT on the lesser of investment income or MAGI over the threshold.',
@@ -4343,8 +4357,8 @@ function KeyAssumptions({ rates }) {
     'Survivor benefits: a widow(er) can take a survivor benefit from 60, at 71.5% of the late spouse’s benefit at 60 rising each month to 100% at the survivor full retirement age (66–67, two birth years behind the retirement one); nothing is added for waiting longer. The late spouse’s benefit includes any delayed credits they earned; if they started early, the survivor benefit is capped at the larger of what they were getting and 82.5% of their full amount (SSA’s RIB-LIM). The survivor and own benefits are separate: each is fixed by its own start age, and each year you receive the larger one (SSA pays your own plus the excess), so “survivor first, own at 70” and the reverse both work. Simplifications: the survivor reduction is applied to the credit-increased amount (SSA may reduce only the full-retirement-age amount and add the credits, a little more); ages are whole years. Not modeled: disabled widow(er)s’ benefits from 50, benefits for a surviving spouse caring for a child, the loss of the survivor benefit on remarriage before 60, and the $255 lump sum.',
     'Medicare IRMAA: surcharge = Part B premium above the standard premium + Part D adjustment, per person on Medicare (from 65, or from the Medicare start age entered for someone on SSDI), based on MAGI (AGI plus tax-exempt interest) from two years earlier, judged on the thresholds for the filing status of that year’s return (a surviving spouse is judged on the joint return for two years). For the first two projection years the income you entered for the two prior years is used; if left blank, this year’s income without the conversion stands in. Thresholds grow with bracket inflation, premiums with general inflation.',
     'RMDs: start at 72 (born 1950 or earlier), 73 (1951–1959) or 75 (1960+), from the prior year-end balance using the IRS Uniform Lifetime table, or the Joint Life table when your spouse is more than 10 years younger (assumed sole beneficiary).',
-    'Early withdrawals: 10% penalty on traditional withdrawals, and on Roth conversions less than 5 years old, before age 59½ (birthdays assumed mid-year); 20% on non-medical HSA withdrawals before 65. Rule-of-55 and 72(t) exceptions and income tax on early Roth earnings are not modeled. Money already in the Roth at the start is treated as seasoned contributions.',
-    'Growth: the growth rate is a total return. In the taxable account the dividend yield is part of that return, taxed each year and reinvested; cost basis uses the average-cost method. Tax-exempt interest is also part of that return: the amount entered is the yield on today’s taxable balance, applied to each year’s opening balance, so it stops when the account is spent. It is never taxed (federal or state), and is left out of NIIT and the senior deduction, but it counts toward the Social Security taxable part and IRMAA.',
+    'Early withdrawals: 10% penalty on traditional withdrawals, and on Roth conversions less than 5 years old, before age 59½ (birthdays assumed mid-year); 20% on non-medical HSA withdrawals before 65. Roth earnings withdrawn before 59½ are also taxed as ordinary income. Rule-of-55 and 72(t) exceptions and the Roth five-year rule after 59½ are not modeled. Money already in the Roth at the start is treated as seasoned contributions.',
+    'Growth: the growth rate is a total return. In the taxable account the dividend yield is part of that return, taxed each year and reinvested; cost basis uses the average-cost method, and a fall below the basis is kept as an unrealized loss, so a later recovery is not taxed (realized losses are not deducted). Tax-exempt interest is also part of that return: the amount entered is the yield on today’s taxable balance, applied to each year’s opening balance, so it stops when the account is spent. It is reinvested (adding to cost basis) and never taxed (federal or state), and is left out of NIIT and the senior deduction, but it counts toward the Social Security taxable part and IRMAA.',
     'State tax: federal AGI, less taxable Social Security in states that don’t tax it (Colorado taxes it only for people under 65: each person’s benefits are left out from age 65) and retirement income the state exempts (Pennsylvania and Mississippi: IRA/401(k) withdrawals from 59½ plus Roth conversions and pensions; Illinois: all of them at any age), minus the state’s own standard deduction and personal exemptions, taxed at your state’s brackets (or your flat override); personal exemption credits come off the tax. With a flat override and no state picked, the rate applies to federal taxable income.',
     'State tax limits: partial retirement-income exclusions and credits in other states (e.g. New York’s $20,000 pension and annuity exclusion, Georgia’s retirement exclusion, New Jersey’s pension exclusion) are not modeled, so those states’ tax may be overstated. Also not modeled: income phase-outs of state deductions and exemptions (e.g. Connecticut), extra state deductions for age 65+, other state income adjustments, and local income taxes.',
     'Working years: salary minus pre-tax 401(k)/HSA contributions is taxed; contributions go into the accounts. Salary is assumed to cover spending and its own tax, so no cash flows other than a conversion’s extra tax are modeled while working; other income paid in those years is taxed but not saved.',
@@ -4508,9 +4522,10 @@ function App() {
         notes.push('Could not reach the data updater.');
       }
     }
+    let published = null;
     try {
-      candidates.push(await fetchPublished(true));
-      setUsingEmbedded(false);
+      published = await fetchPublished(true);
+      candidates.push(published);
     } catch (err) {
       notes.push('Could not load the published data file.');
     }
@@ -4529,7 +4544,12 @@ function App() {
     } else {
       if (best.taxYear === current.taxYear && best.lastUpdated === current.lastUpdated && best.lastChecked > current.lastChecked) {
         setRates(best); /* same figures, more recent check date */
+        if (best === published) setUsingEmbedded(false);
+      } else if (published && !E.isNewerRates(current, published) && published.lastChecked >= current.lastChecked) {
+        setRates(published); /* the published file has the same figures: use it */
+        setUsingEmbedded(false);
       }
+      /* An older published file is ignored, and the page keeps saying it uses its built-in copy. */
       const checked = best.lastChecked > current.lastChecked ? best.lastChecked : current.lastChecked;
       setCheckState({ status: 'done', message: `Up to date (${current.taxYear} figures, checked ${fmtDate(checked)}).` + extra });
     }

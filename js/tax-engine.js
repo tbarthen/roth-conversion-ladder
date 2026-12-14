@@ -599,14 +599,19 @@ function stateExcludedRetirementIncome(exclusion, p) {
   let excluded = 0;
   if (exclusion.conversions) excluded += conversion;
   if ((p.age || 0) + 0.5 >= exclusion.iraFromAge) excluded += ira - conversion;
-  if (exclusion.pensions) excluded += Math.max(0, p.pension || 0);
+  /* statePension: the part of `pension` that is a pension (other income
+     streams such as rental or annuity income are not); defaults to all of it. */
+  if (exclusion.pensions) excluded += Math.max(0, p.statePension != null ? p.statePension : (p.pension || 0));
   return excluded;
 }
 
 /**
  * Full federal + state tax for one year.
- * p: { filingStatus, year, age, spouseAge, wages, pension, iraDistributions,
+ * p: { filingStatus, year, age, spouseAge, wages, pension (taxable other
+ *      income), statePension (the part of it that is a pension, for state
+ *      exclusions; defaults to all of it), iraDistributions,
  *      rothConversion (the part of iraDistributions converted to Roth),
+ *      rothEarnings (Roth earnings withdrawn before 59 1/2: ordinary income),
  *      hsaTaxable, ssBenefits, dividends, capitalGains, stateRate (percent,
  *      flat) or stateBrackets (progressive, already indexed),
  *      stateTaxesSocialSecurity, stateSsExemptShare (0-1: the part of the
@@ -625,7 +630,7 @@ function stateExcludedRetirementIncome(exclusion, p) {
 function computeYearTax(td, p) {
   const fs = p.filingStatus;
   const infl = p.bracketInflation || 0;
-  const ordinaryIncome = (p.wages || 0) + (p.pension || 0) + (p.iraDistributions || 0) + (p.hsaTaxable || 0);
+  const ordinaryIncome = (p.wages || 0) + (p.pension || 0) + (p.iraDistributions || 0) + (p.hsaTaxable || 0) + Math.max(0, p.rothEarnings || 0);
   const preferentialGross = Math.max(0, p.dividends || 0) + Math.max(0, p.capitalGains || 0);
   const incomeBeforeSS = ordinaryIncome + preferentialGross;
   /* Tax-exempt interest (municipal bonds) is not taxed, but it counts in the
@@ -912,6 +917,15 @@ const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const orDefault = (v, d) => (isNaN(v) ? d : v);
 
 const INCOME_TAX_KINDS = ['full', 'partial', 'socialSecurity'];
+const INCOME_STREAM_KINDS = ['pension', 'other'];
+
+/** A stream's kind: 'pension' (a pension or retirement-plan payout, which
+    states with a pension exclusion leave out) or 'other'. Streams saved
+    before the kind existed are pensions when their name says so. */
+function streamKind(x) {
+  if (INCOME_STREAM_KINDS.includes(x.kind)) return x.kind;
+  return typeof x.name === 'string' && /pension/i.test(x.name) ? 'pension' : 'other';
+}
 
 /**
  * Other income (pensions, disability, annuities, rental...) as a list of
@@ -920,6 +934,8 @@ const INCOME_TAX_KINDS = ['full', 'partial', 'socialSecurity'];
  * for life), cola ('inflation' | 'none' | 'custom' with colaRate %, or a
  * number), taxable ('full' | 'partial' with taxablePercent | 'socialSecurity',
  * i.e. taxed like Social Security). Ages are the owner's. Older profiles had a
+ * kind ('pension' | 'other': only pensions count for a state's pension
+ * exclusion). Older profiles had a
  * single pensionIncome: it becomes one fully-taxable stream starting at
  * retirement and rising with inflation, which is what it always did.
  */
@@ -928,7 +944,7 @@ function normalizeIncomeStreams(r, { retirementAge, isMFJ, inflationRate }) {
   let list = Array.isArray(r.incomeStreams) ? r.incomeStreams : null;
   if (list === null) {
     const pension = money(r.pensionIncome);
-    list = pension > 0 ? [{ name: 'Pension', amount: pension, owner: 'you', startAge: retirementAge, endAge: '', cola: 'inflation', taxable: 'full' }] : [];
+    list = pension > 0 ? [{ name: 'Pension', amount: pension, owner: 'you', startAge: retirementAge, endAge: '', cola: 'inflation', taxable: 'full', kind: 'pension' }] : [];
   }
   return list.filter(isObj).map((x, i) => {
     const startAge = clamp(Math.round(orDefault(toNum(x.startAge), 0)), 0, 120);
@@ -940,8 +956,10 @@ function normalizeIncomeStreams(r, { retirementAge, isMFJ, inflationRate }) {
     else if (x.cola === 'custom') colaRate = clamp(orDefault(toNum(x.colaRate), inflationRate), 0, 15);
     else colaRate = inflationRate;
     const taxable = INCOME_TAX_KINDS.includes(x.taxable) ? x.taxable : 'full';
+    const name = typeof x.name === 'string' && x.name.trim() ? x.name.trim().slice(0, 60) : `Income ${i + 1}`;
     return {
-      name: typeof x.name === 'string' && x.name.trim() ? x.name.trim().slice(0, 60) : `Income ${i + 1}`,
+      name,
+      kind: streamKind(x),
       amount: money(x.amount),
       owner: x.owner === 'spouse' && isMFJ ? 'spouse' : 'you',
       startAge,
@@ -1184,13 +1202,14 @@ function validateInputs(raw, td) {
  * startYear, year }. A stream is paid while its owner's age is at or past
  * startAge and below endAge (a spouse's stream also only while they are
  * alive), grown from today's dollars at its own cost-of-living rate.
- * Returns { taxable, taxFree, ssOwn, ssSpouse, total, items }: taxable is
- * ordinary income (fully-taxable streams and the taxable share of partly-
- * taxable ones), taxFree the rest of those, ssOwn/ssSpouse the streams taxed
+ * Returns { taxable, pensionTaxable, taxFree, ssOwn, ssSpouse, total, items }:
+ * taxable is ordinary income (fully-taxable streams and the taxable share of
+ * partly-taxable ones), pensionTaxable the part of it from pension streams,
+ * taxFree the rest of those, ssOwn/ssSpouse the streams taxed
  * like Social Security (added to the benefits, by owner).
  */
 function incomeStreamsAt(inp, ctx) {
-  const out = { taxable: 0, taxFree: 0, ssOwn: 0, ssSpouse: 0, total: 0, items: [] };
+  const out = { taxable: 0, pensionTaxable: 0, taxFree: 0, ssOwn: 0, ssSpouse: 0, total: 0, items: [] };
   for (const st of inp.incomeStreams || []) {
     const spouse = st.owner === 'spouse';
     if (spouse && (!ctx.spouseAlive || ctx.sAge === null || ctx.sAge === undefined)) continue;
@@ -1205,10 +1224,11 @@ function incomeStreamsAt(inp, ctx) {
     } else {
       taxablePart = st.taxable === 'partial' ? amount * st.taxablePercent / 100 : amount;
       out.taxable += taxablePart;
+      if (st.kind === 'pension') out.pensionTaxable += taxablePart;
       out.taxFree += amount - taxablePart;
     }
     out.total += amount;
-    out.items.push({ name: st.name, owner: st.owner, amount, taxablePart, taxable: st.taxable, taxablePercent: st.taxablePercent });
+    out.items.push({ name: st.name, kind: st.kind, owner: st.owner, amount, taxablePart, taxable: st.taxable, taxablePercent: st.taxablePercent });
   }
   return out;
 }
@@ -1280,8 +1300,11 @@ function runProjection(rawInputs, scenario, opts, td) {
       remaining -= draw;
       if (penaltyAge && (year - conv.year) < pen.rothConversionSeasoningYears) penalty += draw * pen.earlyDistributionRate;
     }
-    if (remaining > 0 && penaltyAge) penalty += remaining * pen.earlyDistributionRate; /* earnings */
-    return { withdrawn, penalty };
+    /* Earnings taken before 59 1/2 are a non-qualified distribution: taxed as
+       ordinary income as well as penalized (IRC 408A(d)). */
+    const earnings = penaltyAge ? Math.max(0, remaining) : 0;
+    if (earnings > 0) penalty += earnings * pen.earlyDistributionRate;
+    return { withdrawn, penalty, earnings };
   }
 
   for (let k = 0; k <= lastAge - inp.currentAge; k++) {
@@ -1305,7 +1328,9 @@ function runProjection(rawInputs, scenario, opts, td) {
     tradBal *= 1 + inp.preRetirementGrowth / 100;
     rothBal *= 1 + inp.rothGrowth / 100;
     taxBal *= 1 + inp.taxableGrowth / 100;
-    taxBasis += dividends;
+    /* Reinvested dividends and tax-exempt interest were paid out (the
+       interest untaxed), so both add to basis and are not taxed again as gains. */
+    taxBasis += dividends + taxExemptInterest;
     hsaBal *= 1 + inp.preRetirementGrowth / 100;
 
     /* 3. Contributions while working (traditional + HSA are pre-tax). HSA
@@ -1357,7 +1382,8 @@ function runProjection(rawInputs, scenario, opts, td) {
 
     const taxParams = (conv, w) => ({
       filingStatus, year, age, spouseAge: spouseForTax,
-      wages, pension, iraDistributions: rmd + conv + w.fromTrad, rothConversion: conv, hsaTaxable: w.fromHSA,
+      wages, pension, statePension: other.pensionTaxable, iraDistributions: rmd + conv + w.fromTrad, rothConversion: conv, hsaTaxable: w.fromHSA,
+      rothEarnings: w.rothEarnings || 0,
       ssBenefits: ssIncome, dividends, capitalGains: w.gains, taxExemptInterest,
       stateRate: inp.stateTaxRate, stateBrackets, stateTaxesSocialSecurity: inp.stateTaxesSocialSecurity, stateSsExemptShare: ssExemptShare,
       stateDeduction: stateAllow ? stateAllow.deduction : null, stateCredit: stateAllow ? stateAllow.credit : 0,
@@ -1391,18 +1417,26 @@ function runProjection(rawInputs, scenario, opts, td) {
        taxable income, which changes the tax. With the conversion held fixed
        the iteration is monotone (more tax -> more withdrawals -> more tax),
        so it converges in a few steps. */
-    /* While working, the paycheck covers the tax there would be without a
-       conversion; a conversion's extra tax is paid from the accounts (or
-       withheld), like any other year. */
-    const noWithdrawals = { fromTaxable: 0, gains: 0, basisOut: 0, fromRoth: 0, fromTrad: 0, fromHSA: 0 };
+    /* While working, the paycheck covers the tax on the wages (and the
+       taxable account's dividends) and any Medicare surcharge. The extra tax
+       from a conversion, an RMD, Social Security or other income is paid from
+       that income (the rest is saved in the taxable account) or from the
+       accounts (or withheld), like any other year. */
+    const noWithdrawals = { fromTaxable: 0, gains: 0, basisOut: 0, fromRoth: 0, fromTrad: 0, fromHSA: 0, rothEarnings: 0 };
     let paycheckCovered = null;
     const paycheckTax = () => {
-      if (paycheckCovered === null) paycheckCovered = computeYearTax(td, taxParams(0, noWithdrawals)).incomeTax + irmaaFor(noWithdrawals).surcharge.annual;
+      if (paycheckCovered === null) {
+        const wagesOnly = { ...taxParams(0, noWithdrawals), iraDistributions: 0, rothConversion: 0, pension: 0, statePension: 0, ssBenefits: 0 };
+        paycheckCovered = computeYearTax(td, wagesOnly).incomeTax + irmaaFor(noWithdrawals).surcharge.annual;
+      }
       return paycheckCovered;
     };
+    /* Income that arrives as cash and pays for spending and taxes first:
+       benefits, other income and the RMD (in working years too). */
+    const cash = rmd + ssIncome + pension + other.taxFree;
 
     const settle = (conv) => {
-      let w = { fromTaxable: 0, gains: 0, basisOut: 0, fromRoth: 0, fromTrad: 0, fromHSA: 0 };
+      let w = { ...noWithdrawals };
       let tax, irmaa = { annual: 0, tier: 0, tierLabel: 'None' }, irmaaMagi = null;
       let rothPenalty = 0, tradPenalty = 0, hsaPenalty = 0, withholdPenalty = 0, taxFromConversion = 0;
       let unmet = 0, surplus = 0, layers = null;
@@ -1415,11 +1449,10 @@ function runProjection(rawInputs, scenario, opts, td) {
         hsaPenalty = age < pen.hsaPenaltyFreeAge ? w.fromHSA * pen.hsaNonMedicalRate : 0;
         const taxesDue = tax.incomeTax + irmaa.annual + tradPenalty + hsaPenalty + rothPenalty + withholdPenalty;
 
-        if (working && conv <= 0) break; /* taxes come out of the paycheck */
+        if (working && conv <= 0 && cash <= 0) break; /* taxes come out of the paycheck */
 
-        /* What the accounts must pay: everything when retired; while working
-           only the extra tax the conversion (and the withdrawals paying for
-           it) causes. */
+        /* What must be paid: everything when retired; while working only the
+           tax beyond the paycheck's share. */
         const owed = Math.max(0, taxesDue - (working ? paycheckTax() : 0));
 
         /* Paying tax "from the conversion" = withholding: that slice never
@@ -1428,20 +1461,21 @@ function runProjection(rawInputs, scenario, opts, td) {
         taxFromConversion = payFromConversion && conv > 0 ? Math.min(owed, conv) : 0;
         withholdPenalty = earlyPenaltyApplies(age) ? taxFromConversion * pen.earlyDistributionRate : 0;
 
-        /* Retired: benefits, other income and the RMD pay for spending first.
-           Working: salary covers spending and its own tax; other cash is not
-           modeled. */
-        const cash = working ? 0 : rmd + ssIncome + pension + other.taxFree;
+        /* Benefits, other income and the RMD pay first (while working the
+           salary covers spending, so they only pay tax); the rest is saved. */
         let need = spendingTarget + owed - taxFromConversion - cash;
-        surplus = working ? 0 : Math.max(0, -need);
+        surplus = Math.max(0, -need);
         need = Math.max(0, need);
 
         const prev = w;
-        w = { fromTaxable: 0, gains: 0, basisOut: 0, fromRoth: 0, fromTrad: 0, fromHSA: 0 };
+        w = { ...noWithdrawals };
         w.fromTaxable = Math.min(need, taxBal);
         if (w.fromTaxable > 0 && taxBal > 0) {
-          w.basisOut = w.fromTaxable * Math.min(1, taxBasis / taxBal);
-          w.gains = w.fromTaxable - w.basisOut;
+          /* Average cost: the withdrawal takes its share of the basis. Basis
+             above the balance (an unrealized loss) is kept, so a later
+             recovery is not taxed; realized losses are not deducted. */
+          w.basisOut = taxBasis * (w.fromTaxable / taxBal);
+          w.gains = Math.max(0, w.fromTaxable - w.basisOut);
         }
         need -= w.fromTaxable;
 
@@ -1459,6 +1493,7 @@ function runProjection(rawInputs, scenario, opts, td) {
         if (convIn > 0) layers.conversions.push({ year, remaining: convIn });
         const roth = withdrawRoth(layers, need, rothBal + convIn, year, age);
         w.fromRoth = roth.withdrawn;
+        w.rothEarnings = roth.earnings;
         rothPenalty = roth.penalty;
         need -= w.fromRoth;
 
@@ -1469,7 +1504,7 @@ function runProjection(rawInputs, scenario, opts, td) {
 
         const moved = Math.abs(w.fromTaxable - prev.fromTaxable) + Math.abs(w.fromRoth - prev.fromRoth)
           + Math.abs(w.fromTrad - prev.fromTrad) + Math.abs(w.fromHSA - prev.fromHSA)
-          + Math.abs(taxFromConversion - prevTFC);
+          + Math.abs(w.rothEarnings - prev.rothEarnings) + Math.abs(taxFromConversion - prevTFC);
         if (iter > 0 && moved < 0.5) break;
       }
 
@@ -1536,7 +1571,7 @@ function runProjection(rawInputs, scenario, opts, td) {
       conversionLayers.push({ year, remaining: convIn });
     }
     taxBal = Math.max(0, taxBal - w.fromTaxable + surplus);
-    taxBasis = Math.max(0, Math.min(taxBal, taxBasis - w.basisOut + surplus));
+    taxBasis = taxBal > 0.005 ? Math.max(0, taxBasis - w.basisOut + surplus) : 0;
     hsaBal = Math.max(0, hsaBal - w.fromHSA);
 
     const heir = inp.heirTaxRate / 100;
@@ -1552,8 +1587,7 @@ function runProjection(rawInputs, scenario, opts, td) {
     const drawdownTax = (() => {
       const gains = Math.max(0, taxBal - taxBasis);
       if (tradBal + gains <= 0) return 0;
-      const none = { fromTaxable: 0, gains: 0, basisOut: 0, fromRoth: 0, fromTrad: 0, fromHSA: 0 };
-      const params = (ira, cg) => ({ ...taxParams(0, none), wages: 0, iraDistributions: ira, rothConversion: 0, hsaTaxable: 0, capitalGains: cg });
+      const params = (ira, cg) => ({ ...taxParams(0, noWithdrawals), wages: 0, iraDistributions: ira, rothConversion: 0, hsaTaxable: 0, capitalGains: cg });
       const without = computeYearTax(td, params(0, 0));
       const withDraw = computeYearTax(td, params(tradBal / DRAWDOWN_YEARS, gains / DRAWDOWN_YEARS));
       const irmaaOf = (t) => irmaaSurcharge(td, t.magi, filingStatus, year, bInfl, infl, medicarePeople).annual;
@@ -1567,9 +1601,9 @@ function runProjection(rawInputs, scenario, opts, td) {
       salary, wages, pension, ssIncome, ssOwn: ss.own, ssSurvivor: ss.survivor, ssSource: ss.source, taxableSS: tax.taxableSS, rmd,
       otherIncome: other.total, otherIncomeTaxable: other.taxable, otherIncomeTaxFree: other.taxFree,
       otherIncomeLikeSS: other.ssOwn + other.ssSpouse, incomeStreams: other.items,
-      paycheckTax: working && conv > 0 ? paycheckTax() : (working ? totalTax : 0),
+      paycheckTax: working ? Math.min(totalTax, paycheckTax()) : 0,
       conversionAmount: conv, taxFromConversion,
-      taxableWithdrawal: w.fromTaxable, rothWithdrawal: w.fromRoth,
+      taxableWithdrawal: w.fromTaxable, rothWithdrawal: w.fromRoth, rothEarningsTaxed: w.rothEarnings,
       tradWithdrawal: w.fromTrad, hsaWithdrawal: w.fromHSA,
       dividendIncome: dividends, taxExemptInterest, realizedCapGains: w.gains,
       agi: tax.agi, stdDeduction: tax.stdDeduction, seniorBonus: tax.seniorBonus,

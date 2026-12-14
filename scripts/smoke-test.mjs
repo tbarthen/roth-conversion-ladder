@@ -190,7 +190,7 @@ try {
     check(await page.locator('input[name="goal"][value="spendable"]').isChecked(), 'older saved profile (no goal) loads with "Keep the most for myself"');
     check((await page.locator('.income-row').count()) === 1, 'older profile\'s pension migrated to one income row');
     check((await page.locator('.income-row input[type="text"]').first().inputValue()) === 'Pension', 'migrated row is named Pension');
-    check((await page.locator('.income-row-desc').first().innerText()).includes('$24,000 a year of your income from your age 62, for life, rising with inflation, fully taxable'), 'migrated row keeps the old behaviour');
+    check((await page.locator('.income-row-desc').first().innerText()).includes('$24,000 a year of your income (a pension) from your age 62, for life, rising with inflation, fully taxable'), 'migrated row keeps the old behaviour');
     check((await page.locator('label', { hasText: "Heirs' Tax Rate" }).count()) === 0, "heirs' tax rate hidden under the spendable goal");
     await page.getByRole('button', { name: 'Calculate Optimal Strategy' }).first().click();
     await page.waitForSelector('.plain-headline', { timeout: 30000 });
