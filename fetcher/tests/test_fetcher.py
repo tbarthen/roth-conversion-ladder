@@ -258,9 +258,13 @@ class Parsers(unittest.TestCase):
 class FakeGitHub:
     def __init__(self, rates, index_html):
         self.files = {"data/rates.json": format_rates_json(rates), "index.html": index_html}
-        self.commits, self.issues = [], []
+        self.commits, self.issues, self.reads = [], [], []
+
+    def branch_sha(self, branch):
+        return f"sha-of-{branch}"
 
     def read_file(self, path, ref):
+        self.reads.append((path, ref))
         return self.files[path]
 
     def commit_files(self, base, target, files, message):
@@ -310,7 +314,7 @@ class Updater(unittest.TestCase):
         self.assertEqual(result["status"], "checked", result)
         self.assertEqual(len(gh.commits), 1)
         base, target, files, message = gh.commits[0]
-        self.assertEqual((base, target), ("main", "claude/tax-data-update"))
+        self.assertEqual((base, target), ("sha-of-main", "claude/tax-data-update"))
         new = json.loads(files["data/rates.json"])
         self.assertEqual(new["lastChecked"], "2026-10-28")
         self.assertEqual(new["lastUpdated"], rates["lastUpdated"])
@@ -339,6 +343,25 @@ class Updater(unittest.TestCase):
         self.assertEqual(new["items"]["stateIncomeTax"]["effectiveYear"], 2026)
         self.assertEqual(validate_rates(new), [])
         self.assertTrue(any("not published yet" in n for n in result["notes"]))
+
+    def test_irmaa_published_before_federal_waits_instead_of_failing(self):
+        rates = load_fixture_rates()
+        page = fixture("irmaa_2026.html").replace("2026", "2027")
+        pages = pages_for(2027, sources.NotPublished("404"), page)
+        gh, result = self.run_check(rates, datetime.date(2027, 1, 5), pages)
+        self.assertEqual(result["status"], "checked", result)
+        self.assertEqual(gh.issues, [])
+        new = json.loads(gh.commits[0][2]["data/rates.json"])
+        self.assertEqual(new["lastChecked"], "2027-01-05")
+        self.assertEqual(new["taxYear"], 2026)
+        self.assertEqual(new["items"], rates["items"])
+        self.assertTrue(any("wait for the 2027 federal figures" in n for n in result["notes"]), result["notes"])
+        self.assertFalse(any("updated to 2027" in n for n in result["notes"]), result["notes"])
+
+    def test_reads_and_commit_share_one_base_commit(self):
+        gh, _ = self.run_check(load_fixture_rates(), datetime.date(2027, 1, 5), pages_for(2027, fixture("federal_2027.html")))
+        self.assertEqual({ref for _, ref in gh.reads}, {"sha-of-main"})
+        self.assertEqual(gh.commits[0][0], "sha-of-main")
 
     def test_pending_source_after_march_opens_issue(self):
         rates = load_fixture_rates()

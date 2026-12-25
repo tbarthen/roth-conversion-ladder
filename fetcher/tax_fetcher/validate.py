@@ -138,7 +138,8 @@ def _v_ss_claim(v, err):
     _ascending_table(v.get("fullRetirementAge"), "bornThrough",
                      lambda r: _int(r.get("years")) and _int(r.get("months")) and 0 <= r["months"] <= 11,
                      "fullRetirementAge", err)
-    for k in ("earlyReductionFirst36Months", "earlyReductionPerYearBeyond36", "delayedCreditPerYear"):
+    for k in ("earlyReductionFirst36Months", "earlyReductionPerYearBeyond36", "delayedCreditPerYear",
+              "spousalShare", "spousalReductionFirst36Months", "spousalReductionPerYearBeyond36"):
         if not _num(v.get(k)) or not 0 < v[k] < 1:
             err(f"{k} out of range")
     if not _int(v.get("earliestClaimAge")) or not _int(v.get("maxCreditAge")) or v["earliestClaimAge"] >= v["maxCreditAge"]:

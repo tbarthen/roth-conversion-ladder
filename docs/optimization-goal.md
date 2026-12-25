@@ -34,6 +34,15 @@ ordered from the **least to the most aggressive**: lower bracket first, and
 within a bracket, staying under the IRMAA threshold ("avoid") before ignoring it.
 That order is what "less aggressive" means below.
 
+A year in which a plan converts nothing draws the accounts in the same order as
+not converting (traditional before Roth after 59½), so a plan that never
+converts is identical to the baseline and its gain is zero. Rows whose
+conversion stopped at the Medicare threshold carry `irmaaLimited`
+(`summarizePlan(...).irmaaLimitedYears`), which the headline uses.
+
+When the winning plan is not worth it (`worthIt` false), the page shows no
+amount to convert and calls it the best plan tried, not the suggested plan.
+
 ## Goal 1: keep the most for myself (spendable wealth)
 
 **Measure.** Spendable wealth at the end of the plan, in today's dollars:
@@ -96,7 +105,7 @@ goal and says what was optimized:
 | "Worth it" test | spendable-wealth gain > $500 and no extra unpaid spending | after-tax estate gain > $500 |
 | First tile | Yours to spend (± vs not converting, both totals) | Left to your heirs (± vs not converting) |
 | Second tile | Tax over your lifetime | Tax over your lifetime |
-| Break-even tile | same age; "not in your lifetime" does not promise a payoff for heirs | as before |
+| Break-even tile | same age (cumulative tax in today's dollars, like the lifetime-tax tile); "not in your lifetime" does not promise a payoff for heirs | as before |
 | Notes | what was optimized, the drawdown tax in each total, the plans set aside by the guard, how to switch goal | what was optimized, the heirs' rate used, how to switch goal |
 | Plain-view chart | What you'd have to spend, over time | What you'd leave after taxes |
 | Details summary | Spendable Wealth Advantage first (with both drawdown taxes), Lifetime Taxes second | After-Tax Wealth Advantage first, Lifetime Taxes second |

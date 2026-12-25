@@ -143,6 +143,9 @@
         ],
         "earlyReductionFirst36Months": 0.2,
         "earlyReductionPerYearBeyond36": 0.05,
+        "spousalShare": 0.5,
+        "spousalReductionFirst36Months": 0.25,
+        "spousalReductionPerYearBeyond36": 0.05,
         "delayedCreditPerYear": 0.08,
         "earliestClaimAge": 62,
         "maxCreditAge": 70

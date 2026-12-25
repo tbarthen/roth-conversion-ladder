@@ -48,10 +48,9 @@ class GitHub:
     def branch_sha(self, branch):
         return self._call("GET", f"/git/ref/heads/{branch}")["object"]["sha"]
 
-    def commit_files(self, base_branch, target_branch, files, message):
-        """Create one commit on top of base_branch containing `files`
+    def commit_files(self, base_sha, target_branch, files, message):
+        """Create one commit on top of commit base_sha containing `files`
         ({path: text}) and point target_branch at it. Returns the commit URL."""
-        base_sha = self.branch_sha(base_branch)
         base_tree = self._call("GET", f"/git/commits/{base_sha}")["tree"]["sha"]
         tree = self._call("POST", "/git/trees", {
             "base_tree": base_tree,

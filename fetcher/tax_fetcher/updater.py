@@ -129,7 +129,16 @@ def build_candidate(prior, today, fetch, deadline):
                 it["value"], it["effectiveYear"], it["source"] = new_value, year, url
                 notes.append(f"{it['label']}: updated to {year} figures.")
 
+    # The document's tax year follows the federal figures. A source that is out
+    # before them (often IRMAA) waits, so no item is ever ahead of the tax year.
     fed_year = items["federalBrackets"]["effectiveYear"]
+    for _, _, _, keys in GROUPS:
+        for key in keys:
+            if items[key]["effectiveYear"] > fed_year:
+                notes.remove(f"{items[key]['label']}: updated to {year} figures.")
+                notes.append(f"{items[key]['label']}: {year} figures are out, but wait for the {year} federal figures; "
+                             f"keeping {prior['items'][key]['effectiveYear']} figures.")
+                items[key] = copy.deepcopy(prior["items"][key])
     for key in STATUTORY:
         if items[key]["effectiveYear"] < fed_year:
             items[key]["effectiveYear"] = fed_year
@@ -146,7 +155,10 @@ def run_check(gh, today, fetch=None, time_budget=45.0, base_branch="main", targe
     """Run one check. Returns a JSON-serializable result dict."""
     fetch = fetch or (lambda urls: sources.fetch_first(urls, timeout=12))
     deadline = time.monotonic() + time_budget
-    prior = json.loads(gh.read_file(RATES_PATH, base_branch))
+    # Read everything at one commit and build on that commit: a change merged to
+    # the base branch meanwhile then merges (or conflicts) instead of being undone.
+    base_sha = gh.branch_sha(base_branch)
+    prior = json.loads(gh.read_file(RATES_PATH, base_sha))
     prior_problems = validate_rates(prior)
     if prior_problems:
         body = "The current data/rates.json on main is invalid:\n\n" + "\n".join(f"- {p}" for p in prior_problems)
@@ -181,11 +193,11 @@ def run_check(gh, today, fetch=None, time_budget=45.0, base_branch="main", targe
         return {"status": "unchanged", "message": "Already checked today; figures unchanged.", "notes": notes, "rates": prior}
 
     formatted = format_rates_json(cand)
-    index_html = gh.read_file(INDEX_PATH, base_branch)
+    index_html = gh.read_file(INDEX_PATH, base_sha)
     files = {RATES_PATH: formatted, INDEX_PATH: embed_in_index(index_html, formatted)}
     summary = "Update tax data" if changed else "Tax data check: no changes"
     message = f"{summary} ({today.isoformat()})\n\n" + "\n".join(f"- {n}" for n in notes or ["All figures confirmed."])
-    commit_url = gh.commit_files(base_branch, target_branch, files, message)
+    commit_url = gh.commit_files(base_sha, target_branch, files, message)
     return {"status": "updated" if changed else "checked",
             "message": "Committed new figures; the site updates in a few minutes." if changed
             else "Figures unchanged; recorded today's check.",

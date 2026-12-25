@@ -85,6 +85,12 @@ optimizer scores the resulting plans the same way, so a plan converts while
 working only when that comes out ahead on the chosen goal. Custom plans
 convert in working years too.
 
+**Salary growth.** The salary and the yearly contributions are entered in
+today's dollars and rise with the inflation rate until retirement, like the
+brackets, so the room under a bracket does not grow just because time passes.
+Planning to work with no income entered gets a warning on the form and in the
+results: the model would treat those years as untaxed room to convert.
+
 **Paying the tax.** The paycheck is assumed to cover the tax on the wages
 alone (the year's tax computed on wages and the taxable account's dividends,
 with no conversion, RMD, Social Security, other income or withdrawals) and

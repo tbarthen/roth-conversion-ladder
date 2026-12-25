@@ -171,6 +171,51 @@ try {
     await context.close();
   }
 
+  /* 4b2. Accepted claiming ages are saved; imports can't break or wipe the form;
+     a losing plan is not suggested; sections open from the keyboard */
+  {
+    const { page, errors, context } = await newPage();
+    const saved = () => page.evaluate(() => JSON.parse(localStorage.getItem('roth-optimizer-profile')));
+    const calc = async () => { await page.getByRole('button', { name: 'Calculate Optimal Strategy' }).first().click(); await page.waitForSelector('.plain-headline', { timeout: 30000 }); };
+    const input = (label) => page.locator('.form-group', { has: page.locator('label', { hasText: label }) }).first().locator('input');
+    const importJson = (value) => page.setInputFiles('input[type="file"]', { name: 'p.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(value)) });
+    await page.locator('select').first().selectOption('widow-61');
+    await calc();
+    await page.locator('.plain-notes .note-action').click();
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('roth-optimizer-profile')).ssStartAge === 70, null, { timeout: 10000 });
+    check((await saved()).survivorStartAge === 61, 'accepted claiming ages are saved with the profile');
+    await page.locator('.results-close').click();
+
+    const alerts = [];
+    page.on('dialog', d => { alerts.push(d.message()); d.accept(); });
+    await importJson([1, 2]);
+    await page.waitForTimeout(300);
+    check(alerts.length === 1 && (await input(/^Current Age/).inputValue()) === '61', 'an unrelated JSON file is refused and the form kept');
+    await importJson({ currentAge: 62, retirementAge: 62, incomeStreams: 'none', rothBalance: { a: 1 }, filingStatus: 'single', annualSpending: 50000, traditionalBalance: 800000,
+      taxableBalance: 300000, ssAnnualBenefit: 30000, targetBracket: '0.35', preRetirementGrowth: 6, taxableGrowth: 5 });
+    await page.waitForSelector('.import-banner');
+    check((await input(/^Current Age/).inputValue()) === '62', 'a damaged profile still loads its good fields');
+    const header = page.locator('.collapsible-header', { hasText: 'Assumptions & Strategy' });
+    check(/Roth 6%, taxable 5%/.test(await header.innerText()), 'summary shows per-account growth rates');
+    await header.focus();
+    await page.keyboard.press('Enter');
+    check((await header.getAttribute('aria-expanded')) === 'true' && (await input(/^Taxable Growth Rate/).inputValue()) === '5', 'section opens from the keyboard with per-account rates showing');
+    await calc();
+    check(/worse off/.test(await page.locator('.plain-headline').innerText()), 'a large loss is not called slight');
+    check(!/to convert/.test((await page.locator('.plain-tile').allInnerTexts()).join(' ')), 'no amount to convert when converting is not suggested');
+    await page.locator('.results-close').click();
+
+    await input(/^Income Last Year/).fill('500000');
+    await page.locator('select').first().selectOption('affluent-near-rmd');
+    check((await input(/^Income Last Year/).inputValue()) === '', 'a sample profile clears the previous prior-year income');
+    await page.locator('label.goal-option', { hasText: 'Leave the most to my heirs' }).click();
+    await input(/^Heirs/).fill('');
+    await calc();
+    check(/after the 24% tax/.test(await page.locator('.plain-notes').innerText()), 'a blank rate is described as the default it uses');
+    check(errors.length === 0, `no page errors (${errors.join('; ')})`);
+    await context.close();
+  }
+
   /* 4c. Goal: an older saved profile (no goal) loads with "Keep the most for myself";
      the heirs' tax rate appears only for the heirs goal; results say what was optimized */
   {

@@ -323,12 +323,16 @@ test('optimizer runs quickly on the sample profiles', () => {
 });
 
 test('break-even age: when lifetime taxes of the conversion plan stop exceeding the baseline', () => {
-  const rows = (cum) => cum.map((c, i) => ({ age: 60 + i, cumulativeTax: c }));
+  const rows = (cum) => cum.map((c, i) => ({ age: 60 + i, totalTax: c - (i ? cum[i - 1] : 0) }));
   assert.equal(E.findBreakevenAge(rows([0, 10, 20, 30]), rows([5, 15, 18, 25])), 62);
   assert.equal(E.findBreakevenAge(rows([0, 10, 20, 30]), rows([5, 15, 25, 35])), null); /* never */
   assert.equal(E.findBreakevenAge(rows([5, 10, 20]), rows([5, 10, 20])), null); /* identical */
   assert.equal(E.findBreakevenAge(rows([5, 10, 20]), rows([4, 9, 19])), null); /* ahead from the start */
   assert.equal(E.findBreakevenAge(rows([0, 10, 20, 30]), rows([5, 8, 25, 29])), 63); /* dips, then behind again */
+  /* judged in today's dollars like lifetimeTax: 100 more now is not paid back by 100 less in 20 years */
+  const flat = (first, last) => Array.from({ length: 21 }, (_, i) => ({ age: 60 + i, totalTax: i === 0 ? first : i === 20 ? last : 0 }));
+  assert.equal(E.findBreakevenAge([...flat(0, 100), { age: 81, totalTax: 0 }], [...flat(100, 0), { age: 81, totalTax: 0 }], 0), 80);
+  assert.equal(E.findBreakevenAge([...flat(0, 100), { age: 81, totalTax: 0 }], [...flat(100, 0), { age: 81, totalTax: 0 }], 2.5), null);
 });
 
 test('effective rate and plain-English summary', () => {
@@ -783,4 +787,62 @@ test('a state pension exclusion covers pension streams only', () => {
   /* Streams saved before the kind existed: a pension when the name says so */
   const n = E.normalizeInputs({ incomeStreams: [{ name: 'Teacher pension', amount: 1 }, { name: 'Rental', amount: 1 }, { name: 'Annuity', amount: 1, kind: 'pension' }] }, td);
   assert.deepEqual(n.incomeStreams.map(x => x.kind), ['pension', 'other', 'pension']);
+});
+
+test('salary and contributions rise with inflation until retirement', () => {
+  const rows = E.runProjection(baseInputs({ currentAge: 50, retirementAge: 60, grossIncome: 120000, inflationRate: 2.5, bracketInflation: 2.5,
+    traditionalBalance: 0, preRetirementGrowth: 0, annualContributions: { traditional: 10000, roth: 0, taxable: 0, hsa: 0 } }), 'noConversion', { startYear: START }, td);
+  assert.equal(rows[0].salary, 120000);
+  assert.ok(Math.abs(rows[9].salary - 120000 * Math.pow(1.025, 9)) < 0.01);
+  assert.ok(Math.abs(rows[1].tradBal - (10000 + 10250)) < 0.01);
+  assert.equal(rows[10].salary, 0);
+});
+
+test('still working with no income entered is flagged', () => {
+  const warned = (over) => E.validateInputs(baseInputs({ currentAge: 50, ...over }), td).warnings.some(w => w.field === 'grossIncome');
+  assert.equal(warned({ retirementAge: 65, grossIncome: 0 }), true);
+  assert.equal(warned({ retirementAge: 65, grossIncome: '' }), true);
+  assert.equal(warned({ retirementAge: 65, grossIncome: 90000 }), false);
+  assert.equal(warned({ retirementAge: 50, grossIncome: 0 }), false);
+});
+
+test('a plan that never converts is identical to not converting', () => {
+  const inp = baseInputs({ rothBalance: 800000, annualSpending: 150000, incomeStreams: [{ name: 'Pension', amount: 90000, startAge: 60, taxable: 'full' }] });
+  const r = E.optimizeStrategy(inp, td, { startYear: START, targetBracket: '0.10' });
+  const s = E.summarizePlan(r, 2);
+  assert.equal(s.conversionYears, 0);
+  assert.equal(s.spendableGainToday, 0);
+  assert.equal(s.taxSavedToday, 0);
+});
+
+test('years whose conversion stops at the IRMAA threshold are marked', () => {
+  const inp = baseInputs({ currentAge: 64, retirementAge: 64 });
+  const go = (irmaaMode) => E.runProjection(inp, 'optimized', { startYear: START, targetBracketRate: 0.24, irmaaMode }, td)[0];
+  assert.equal(go('avoid').irmaaLimited, true);
+  assert.ok(go('avoid').ordinaryTaxableIncome < 201775 - 1000);
+  assert.equal(go('ignore').irmaaLimited, false);
+});
+
+test('spousal benefit: tops the smaller benefit up to half of the other, once both have started', () => {
+  const couple = (over) => E.normalizeInputs({ currentAge: 62, filingStatus: 'marriedFilingJointly', spouseAge: 62, spouseLifeExpectancy: 80, lifeExpectancy: 90,
+    ssAnnualBenefit: 36000, ssStartAge: 67, spouseSsBenefit: 0, spouseSsStartAge: 67, inflationRate: 0, ...over }, td);
+  const plan = (over) => E.socialSecurityPlan(td, couple(over), START);
+  /* no record of their own: half of 36,000 at full retirement age, nothing before, nothing after death */
+  assert.equal(plan({}).at(4).spouse, 0);
+  assert.equal(plan({}).at(5).spouse, 18000);
+  assert.equal(plan({}).at(19).spouse, 0);
+  /* waits for the higher earner to start; no credit for waiting past full retirement age */
+  assert.equal(plan({ ssStartAge: 70 }).at(7).spouse, 0);
+  assert.equal(plan({ ssStartAge: 70 }).at(8).spouse, 18000);
+  /* started at 62 with a full retirement age of 67: 65% of the half (SSA: 32.5%) */
+  assert.ok(Math.abs(plan({ ssStartAge: 62, spouseSsStartAge: 62 }).at(0).spouse - 36000 * 0.325) < 0.01);
+  /* own 10,000: 10,000 + 8,000; own above half: no top-up; it works the other way round too */
+  assert.equal(plan({ spouseSsBenefit: 10000 }).at(5).spouse, 18000);
+  assert.equal(plan({ spouseSsBenefit: 20000 }).at(5).spouse, 20000);
+  assert.equal(plan({ ssAnnualBenefit: 0, spouseSsBenefit: 36000 }).at(5).paid, 18000);
+  /* both already collecting: the amounts entered are used as is */
+  const both = E.socialSecurityPlan(td, couple({ currentAge: 70, spouseAge: 70, spouseSsBenefit: 5000 }), START);
+  assert.equal(both.at(0).spouse, 5000);
+  /* single and separate filers are unaffected */
+  assert.equal(E.socialSecurityPlan(td, couple({ filingStatus: 'single' }), START).at(5).spouse, 0);
 });

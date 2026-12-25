@@ -149,7 +149,8 @@ const ITEM_VALIDATORS = {
   socialSecurityClaiming: (v, err) => {
     if (!isObj(v)) return err('must be an object');
     validateFraTable(v.fullRetirementAge, err);
-    for (const k of ['earlyReductionFirst36Months', 'earlyReductionPerYearBeyond36', 'delayedCreditPerYear']) {
+    for (const k of ['earlyReductionFirst36Months', 'earlyReductionPerYearBeyond36', 'delayedCreditPerYear',
+      'spousalShare', 'spousalReductionFirst36Months', 'spousalReductionPerYearBeyond36']) {
       if (!isNum(v[k]) || v[k] <= 0 || v[k] >= 1) err(`${k} out of range`);
     }
     if (!isInt(v.earliestClaimAge) || !isInt(v.maxCreditAge) || v.earliestClaimAge >= v.maxCreditAge) err('claim ages invalid');
@@ -756,6 +757,26 @@ function ssClaimingFactor(td, birthYear, claimAge) {
   return 1 + Math.max(0, late) * (c.delayedCreditPerYear / 12);
 }
 
+/** Spousal benefit multiplier for starting it at `claimAge`: full from full
+    retirement age (nothing extra for waiting), reduced each month before it. */
+function ssSpousalFactor(td, birthYear, claimAge) {
+  const c = td.ssClaiming;
+  const early = Math.max(0, fullRetirementAgeMonths(td, birthYear) - Math.max(c.earliestClaimAge, claimAge) * 12);
+  return 1 - Math.min(early, 36) * (c.spousalReductionFirst36Months / 36)
+           - Math.max(0, early - 36) * (c.spousalReductionPerYearBeyond36 / 12);
+}
+
+/**
+ * Yearly spousal top-up: what a married person gets above their own benefit
+ * because half of the other spouse's full-retirement-age amount is larger.
+ * person: { fraAmount, ownAmount (what their own benefit pays) }. Credits
+ * earned by waiting shrink the top-up; an early start reduces it.
+ */
+function spousalTopUp(td, birthYear, claimAge, person, workerFraAmount) {
+  const excess = td.ssClaiming.spousalShare * Math.max(0, workerFraAmount) - Math.max(person.fraAmount, person.ownAmount);
+  return excess > 0 ? excess * ssSpousalFactor(td, birthYear, claimAge) : 0;
+}
+
 /* ============================================================
    SOCIAL SECURITY SURVIVOR BENEFITS
    A widow(er) can take a benefit on the late spouse's record from 60 and
@@ -826,6 +847,18 @@ function socialSecurityPlan(td, inp, startYear, over) {
     const spouseBirthYear = startYear - inp.spouseAge;
     const f = inp.spouseSsAlreadyCollecting ? 1 : ssClaimingFactor(td, spouseBirthYear, inp.spouseSsStartAge);
     spouse = { amount: inp.spouseSsBenefit * f, factor: f, fromAge: inp.spouseSsAlreadyCollecting ? inp.spouseAge : inp.spouseSsStartAge, collecting: inp.spouseSsAlreadyCollecting };
+    /* Spousal top-up, either way round: paid once both have started. Someone
+       already collecting when the other one is too has it in the amount entered. */
+    if (!(own.collecting && spouse.collecting)) {
+      const fraOf = (benefit, collecting, by, start) => collecting ? benefit / ssClaimingFactor(td, by, start) : benefit;
+      const ownFra = fraOf(inp.ssAnnualBenefit, own.collecting, birthYear, inp.ssStartAge);
+      const spouseFra = fraOf(inp.spouseSsBenefit, spouse.collecting, spouseBirthYear, inp.spouseSsStartAge);
+      const k = Math.max(0, own.fromAge - inp.currentAge, spouse.fromAge - inp.spouseAge); /* first year both have started */
+      if (inp.spouseAge + k <= inp.spouseLifeExpectancy) {
+        own.spousal = { amount: spousalTopUp(td, birthYear, inp.currentAge + k, { fraAmount: ownFra, ownAmount: own.amount }, spouseFra), fromAge: inp.currentAge + k };
+        spouse.spousal = { amount: spousalTopUp(td, spouseBirthYear, inp.spouseAge + k, { fraAmount: spouseFra, ownAmount: spouse.amount }, ownFra), fromAge: inp.spouseAge + k };
+      }
+    }
     deathAge = inp.currentAge + (inp.spouseLifeExpectancy - inp.spouseAge) + 1; /* the user's age in the first year without the spouse */
     if (inp.spouseSsBenefit > 0) {
       let deceased;
@@ -855,8 +888,9 @@ function socialSecurityPlan(td, inp, startYear, over) {
     const age = inp.currentAge + k;
     const growth = Math.pow(1 + infl, k);
     const spouseAlive = married && inp.spouseAge + k <= inp.spouseLifeExpectancy;
-    const ownPaid = age >= own.fromAge ? own.amount * growth : 0;
-    const spousePaid = spouse && spouseAlive && inp.spouseAge + k >= spouse.fromAge ? spouse.amount * growth : 0;
+    const topUp = (b, a) => b.spousal && spouseAlive && a >= b.spousal.fromAge ? b.spousal.amount : 0;
+    const ownPaid = age >= own.fromAge ? (own.amount + topUp(own, age)) * growth : 0;
+    const spousePaid = spouse && spouseAlive && inp.spouseAge + k >= spouse.fromAge ? (spouse.amount + topUp(spouse, inp.spouseAge + k)) * growth : 0;
     const survivorPaid = survivor && !spouseAlive && age >= survivor.fromAge ? survivor.amount * growth : 0;
     const paid = Math.max(ownPaid, survivorPaid);
     return { age, spouseAlive, own: ownPaid, spouse: spousePaid, survivor: survivorPaid, paid,
@@ -886,7 +920,10 @@ function suggestSocialSecurityClaiming(rawInputs, td, opts) {
   const value = (ssStartAge, survivorStartAge) => {
     const p = socialSecurityPlan(td, inp, startYear, { ssStartAge, survivorStartAge });
     let v = 0;
-    for (let k = 0; k <= lastAge - inp.currentAge; k++) v += p.at(k).paid / Math.pow(disc, k);
+    for (let k = 0; k <= lastAge - inp.currentAge; k++) {
+      const y = p.at(k);
+      v += (y.paid + y.spouse) / Math.pow(disc, k); /* the spouse's top-up waits for the user's start age */
+    }
     return v;
   };
   const range = (lo, hi, fallback) => { const out = []; for (let a = lo; a <= hi; a++) out.push(a); return out.length ? out : [fallback]; };
@@ -1179,6 +1216,9 @@ function validateInputs(raw, td) {
     earningsTest('ssStartAge', ssStart, fullRetirementAgeMonths(td, birthYear), 'Social Security');
     if (widowed) earningsTest('survivorStartAge', survivorStart, survivorFullRetirementAgeMonths(td, birthYear), 'the survivor benefit');
   }
+  if (isFinite(age) && isFinite(ret) && ret > age && !(Number(r.grossIncome) > 0)) {
+    W('grossIncome', `You plan to work until ${ret} but entered no income. The projection assumes your pay covers your spending until then, so with no income it treats those years as tax-free room to convert and overstates the plan. Enter your income, or if you have stopped working set your retirement age to your current age.`);
+  }
   if (isFinite(age) && isFinite(ret) && ret < age) W('retirementAge', 'Retirement age is before your current age — we’ll treat you as already retired.');
   const basis = Number(r.taxableCostBasis), bal = Number(r.taxableBalance) || 0;
   if (!blank(r.taxableCostBasis) && isFinite(basis) && basis > bal) {
@@ -1335,10 +1375,12 @@ function runProjection(rawInputs, scenario, opts, td) {
 
     /* 3. Contributions while working (traditional + HSA are pre-tax). HSA
        contributions are not allowed once on Medicare, so they stop at the
-       Medicare start age. */
+       Medicare start age. Contributions and the salary are entered in today's
+       dollars and rise with inflation, like spending and the brackets. */
     let pretax = 0;
     if (working) {
-      const c = inp.annualContributions;
+      const c = {};
+      for (const key of Object.keys(inp.annualContributions)) c[key] = indexAmount(inp.annualContributions[key], startYear, year, infl);
       const hsaContribution = age >= inp.medicareAge ? 0 : c.hsa;
       tradBal += c.traditional;
       rothBal += c.roth;
@@ -1350,7 +1392,7 @@ function runProjection(rawInputs, scenario, opts, td) {
     }
 
     /* 5. Income */
-    const salary = working ? inp.grossIncome : 0;
+    const salary = working ? indexAmount(inp.grossIncome, startYear, year, infl) : 0;
     const wages = Math.max(0, salary - pretax);
     /* Other income streams (pension, disability...). The fully taxable part
        is ordinary income ("pension" below); streams taxed like Social
@@ -1407,10 +1449,12 @@ function runProjection(rawInputs, scenario, opts, td) {
       return { magi, surcharge: irmaaSurcharge(td, magi, status, year, bInfl, infl, medicarePeople) };
     };
 
-    /* No-conversion baseline: once withdrawals are penalty-free, spend the
-       traditional account before the Roth (the usual order). Conversion plans
-       fill the bracket with the conversion, so they spend the Roth first. */
-    const tradBeforeRoth = scenario === 'noConversion' && !earlyPenaltyApplies(age);
+    /* Without a conversion this year (the baseline, or a plan's year with
+       nothing to convert): once withdrawals are penalty-free, spend the
+       traditional account before the Roth (the usual order). A year with a
+       conversion fills the bracket with it, so it spends the Roth first. A
+       plan that never converts is therefore identical to the baseline. */
+    const usualOrder = (conv) => !(conv > 0) && !earlyPenaltyApplies(age);
 
     /* 7. Cash flow for a given conversion: spending + taxes, drawn from the
        accounts in order. Iterated to a fixed point because withdrawals create
@@ -1435,7 +1479,7 @@ function runProjection(rawInputs, scenario, opts, td) {
        benefits, other income and the RMD (in working years too). */
     const cash = rmd + ssIncome + pension + other.taxFree;
 
-    const settle = (conv) => {
+    const settle = (conv, tradBeforeRoth = usualOrder(conv)) => {
       let w = { ...noWithdrawals };
       let tax, irmaa = { annual: 0, tier: 0, tierLabel: 'None' }, irmaaMagi = null;
       let rothPenalty = 0, tradPenalty = 0, hsaPenalty = 0, withholdPenalty = 0, taxFromConversion = 0;
@@ -1530,18 +1574,21 @@ function runProjection(rawInputs, scenario, opts, td) {
     /* Fill ordinary taxable income to the top of the target bracket. Each
        trial conversion is settled with its own withdrawals, so the income
        from any IRA spending withdrawals it displaces is accounted for. */
+    let irmaaLimited = false; /* the conversion stopped at the IRMAA threshold, short of the bracket top */
     const optimizedConversion = () => {
       if (tradAvailable <= 0) return 0;
       const ceiling = bracketCeiling(getBrackets(td, filingStatus, year, bInfl), targetBracketRate);
-      let conv = solveMax((x) => settle(x).tax.ordinaryTaxableIncome, ceiling, tradAvailable);
+      /* Trials all use the conversion-year order, zero included, so they stay comparable */
+      let conv = solveMax((x) => settle(x, false).tax.ordinaryTaxableIncome, ceiling, tradAvailable);
       /* Optionally stay under the next Medicare IRMAA threshold (hit 2 years later) */
       const futureMedicare = (age + lookback >= inp.medicareAge) || (isMFJ && sAge + lookback >= inp.spouseMedicareAge);
       if (irmaaMode === 'avoid' && conv > 0 && futureMedicare) {
-        const magiAt = (x) => settle(x).tax.magi;
+        const magiAt = (x) => settle(x, false).tax.magi;
         const base = magiAt(0);
         const next = irmaaThresholds(td, filingStatus, year + lookback, bInfl).find(t => t >= base);
         if (next !== undefined && magiAt(conv) > next - IRMAA_CUSHION) {
           conv = Math.min(conv, solveMax(magiAt, next - IRMAA_CUSHION, conv));
+          irmaaLimited = true;
         }
       }
       return conv < MIN_CONVERSION ? 0 : conv;
@@ -1618,6 +1665,7 @@ function runProjection(rawInputs, scenario, opts, td) {
       afterTaxEstate, cumulativeUnmet, netPosition: afterTaxEstate - cumulativeUnmet,
       drawdownTax, spendableWealth,
       isConversionYear: conv > 0,
+      irmaaLimited: conv > 0 && irmaaLimited,
       isRMDYear: rmd > 0
     });
   }
@@ -1748,22 +1796,31 @@ function optimizeStrategy(rawInputs, td, opts) {
     chosen: { rate: best.rate, irmaaMode: best.irmaaMode, auto: rates.length > 1, goal, passedOver: pick.passedOver },
     baseline: planMetrics(scenarioA, infl),
     candidates: candidates.map(({ scenario, ...c }, i) => ({ ...c, chosen: i === pick.index })),
-    breakevenAge: findBreakevenAge(scenarioA, best.scenario),
+    breakevenAge: findBreakevenAge(scenarioA, best.scenario, infl),
     socialSecurity: (({ widowed, married, own, spouse, survivor, deathAge }) => ({ widowed, married, own, spouse, survivor, deathAge }))(socialSecurityPlan(td, inp, startYear)),
     claiming: suggestSocialSecurityClaiming(rawInputs, td, { startYear })
   };
 }
 
+/** Running total of each year's tax in today's dollars. */
+function cumulativeTaxToday(scenario, inflationRate) {
+  const f = 1 + (inflationRate || 0) / 100;
+  let sum = 0;
+  return scenario.map((r, i) => (sum += r.totalTax / Math.pow(f, i)));
+}
+
 /**
- * Age from which strategy B's lifetime taxes (cumulative) stay at or below
+ * Age from which strategy B's lifetime taxes (cumulative, today's dollars,
+ * the same measure as lifetimeTax) stay at or below
  * strategy A's for every remaining year, after a stretch where B had paid
  * more (the up-front conversion taxes). null when B never paid more, or
  * still has paid more at the end of the projection.
  */
-function findBreakevenAge(scenarioA, scenarioB) {
+function findBreakevenAge(scenarioA, scenarioB, inflationRate) {
   const n = Math.min(scenarioA.length, scenarioB.length);
+  const a = cumulativeTaxToday(scenarioA, inflationRate), b = cumulativeTaxToday(scenarioB, inflationRate);
   let lastBehind = -1;
-  for (let i = 0; i < n; i++) if (scenarioB[i].cumulativeTax > scenarioA[i].cumulativeTax + 1) lastBehind = i;
+  for (let i = 0; i < n; i++) if (b[i] > a[i] + 1) lastBehind = i;
   if (lastBehind < 0 || lastBehind === n - 1) return null;
   return scenarioA[lastBehind + 1].age;
 }
@@ -1827,6 +1884,7 @@ function summarizePlan(result, inflationRate) {
     unmetA, unmetB,
     passedOver: result.chosen && result.chosen.passedOver ? result.chosen.passedOver : [],
     conversionYears: convRows.length,
+    irmaaLimitedYears: convRows.filter(x => x.r.irmaaLimited).length,
     workingConversionYears: convRows.filter(x => x.r.working).length,
     firstConversion: first ? { year: first.r.year, age: first.r.age, amountToday: deflate(first.r.conversionAmount, first.i), extraTaxToday: extraTaxFirstYear } : null,
     lastConversion: convRows.length ? { year: lastRow(convRows).r.year, age: lastRow(convRows).r.age } : null,
@@ -1854,9 +1912,9 @@ return {
   getBrackets, getCapitalGainsBrackets, ordinaryIncomeTax, marginalRate, bracketFill, bracketCeiling,
   standardDeduction, seniorBonusDeduction, capitalGainsTax, netInvestmentIncomeTax,
   taxableSocialSecurity, stateAllowances, computeYearTax, irmaaSurcharge, irmaaThresholds,
-  rmdStartAge, rmdDivisor, requiredMinimumDistribution, fullRetirementAgeMonths, ssClaimingFactor,
+  rmdStartAge, rmdDivisor, requiredMinimumDistribution, fullRetirementAgeMonths, ssClaimingFactor, ssSpousalFactor, spousalTopUp,
   survivorFullRetirementAgeMonths, ssSurvivorFactor, survivorBenefitAmount, socialSecurityPlan, suggestSocialSecurityClaiming,
   normalizeInputs, validateInputs, incomeStreamsAt, runProjection, optimizeStrategy, strategyScore, lifetimeTax, unmetSpendingTotal,
-  planMetrics, choosePlan, findBreakevenAge, effectiveRate, summarizePlan
+  planMetrics, choosePlan, cumulativeTaxToday, findBreakevenAge, effectiveRate, summarizePlan
 };
 });

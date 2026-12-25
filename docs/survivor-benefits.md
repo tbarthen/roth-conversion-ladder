@@ -200,6 +200,14 @@ $30,000):
    following year (or at the survivor start age, or at 60, whichever is
    latest). The last year of the spouse's own benefit is paid in full.
 
+4. **Spousal top-up while both are alive.** `socialSecurityPlan` adds a spousal
+   benefit for married-filing-jointly couples, either way round: once both have
+   started, `spousalShare` (50%) of the other's full-retirement-age amount less
+   the person's own benefit (the larger of the full amount and what they are
+   paid), reduced by 25/36 of 1% a month for the first 36 months before full
+   retirement age and 5/12 of 1% beyond. No credit for waiting. If both already
+   collect, the amounts entered are used as is. It ends at the death.
+
 ## 5. Edge cases
 
 | Case | Handling |
